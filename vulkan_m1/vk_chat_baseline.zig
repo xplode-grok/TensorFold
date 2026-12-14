@@ -143,6 +143,15 @@ fn baseSample() Sample {
     };
 }
 
+fn baselineFdOk(fd: std.c.fd_t) bool {
+    var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
+    const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
+    const signed: isize = @bitCast(rc);
+    if (signed < 0 or !stx.mask.TYPE) return false;
+    if (!std.os.linux.S.ISREG(@as(std.os.linux.mode_t, stx.mode))) return false;
+    return std.c.fchmod(fd, @as(std.c.mode_t, 0o600)) == 0;
+}
+
 fn emit(sample: Sample) void {
     var buf: [1536]u8 = undefined;
     const line = formatSample(&buf, sample) orelse {
@@ -165,6 +174,7 @@ fn emit(sample: Sample) void {
         std.debug.print("VK_BASELINE_JSON_ERROR path\n", .{});
         return;
     }
+    // O_NOFOLLOW only covers the final component; a symlink in a parent directory is still followed.
     const fd = std.c.open(path_c, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
@@ -177,6 +187,10 @@ fn emit(sample: Sample) void {
         return;
     }
     defer _ = std.c.close(fd);
+    if (!baselineFdOk(fd)) {
+        std.debug.print("VK_BASELINE_JSON_ERROR file\n", .{});
+        return;
+    }
     var off: usize = 0;
     var payload: [1600]u8 = undefined;
     if (line.len + 1 > payload.len) {
@@ -322,6 +336,30 @@ test "json line carries the per-turn fields" {
     try std.testing.expectEqual(@as(i64, 99), o.get("peak_rss_kb").?.integer);
     try std.testing.expect(o.get("error").? == .null);
     try std.testing.expect(o.get("extension").? == .null);
+}
+
+test "baseline jsonl fd must be a regular file forced to 0600" {
+    const path = "/tmp/tf-baseline-jsonl-reg";
+    _ = std.c.unlink(path);
+    const fd = std.c.open(path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+        .NOFOLLOW = true,
+    }, @as(std.c.mode_t, 0o644));
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    defer _ = std.c.unlink(path);
+    try std.testing.expect(baselineFdOk(fd));
+    var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
+    const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true }, &stx);
+    try std.testing.expect(@as(isize, @bitCast(rc)) >= 0);
+    try std.testing.expectEqual(@as(u16, 0o600), stx.mode & 0o777);
+    const dir = std.c.open("/tmp", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    try std.testing.expect(dir >= 0);
+    defer _ = std.c.close(dir);
+    try std.testing.expect(!baselineFdOk(dir));
 }
 
 test "vmhwm parser reads the kilobyte field" {

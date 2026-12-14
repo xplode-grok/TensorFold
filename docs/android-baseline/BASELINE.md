@@ -32,7 +32,7 @@ One `getenv` of `TF_VK_BASELINE` runs on entry either way. It does not change to
 
 ## JSONL fields
 
-One object per turn, when the flag is on and the build includes the recorder. `TF_VK_BASELINE_JSONL` must be an absolute path. The file is created mode 0600 and opened with `O_NOFOLLOW` and `O_CLOEXEC`. Put it in the app's private directory, not on shared storage. A relative path or a failed open prints `VK_BASELINE_JSON_ERROR` and does not write the record. If the variable is unset or empty, the line is printed as `VK_BASELINE_JSON` followed by the object, which is what logcat shows for a device process.
+One object per turn, when the flag is on and the build includes the recorder. `TF_VK_BASELINE_JSONL` must be an absolute path. The file is opened with `O_NOFOLLOW` and `O_CLOEXEC`. `O_NOFOLLOW` applies only to the final path component: a symlink in a parent directory is still followed, so the parents must already be the app's own directories. After the open, the fd is checked with `statx` and refused unless it is a regular file, then `fchmod` forces mode 0600 even if the file already existed. Put it in the app's private directory, not on shared storage. A relative path, a non-regular file, or a failed open prints `VK_BASELINE_JSON_ERROR` and does not write the record. If the variable is unset or empty, the line is printed as `VK_BASELINE_JSON` followed by the object, which is what logcat shows for a device process.
 
 The JSONL is conversation-shape metadata: turn length, how much of the prompt was reused, and where a prefix diverged. Keep it out of uploads, bug reports, and backups.
 
@@ -109,7 +109,7 @@ Canonical in-context replies in this set did not break the check, including code
 
 ## Device benchmark
 
-`vulkan_m1/baseline_bench.py` pushes `libtensorfold_vulkan.so` and `fold8-vk-baseline`, runs the fixed 12-turn workload in `vulkan_m1/baseline_workload.json` inside one process, pulls the JSONL, and prints median TTFT and reuse by turn index. `--model-dir` and `--remote-dir` must be absolute device paths. The script quotes every value it places in the remote shell. After each round it deletes the library, the driver, the turns file, and the JSONL it wrote under `--remote-dir` (default `/data/local/tmp`, which other processes can read). `--keep` leaves those files. Do not leave the JSONL on shared storage.
+`vulkan_m1/baseline_bench.py` pushes `libtensorfold_vulkan.so` and `fold8-vk-baseline`, runs the fixed 12-turn workload in `vulkan_m1/baseline_workload.json` inside one process, pulls the JSONL, and prints median TTFT and reuse by turn index. `--model-dir` and `--remote-dir` must be absolute device paths. The script quotes every value it places in the remote shell. It does not delete fixed names in `/data/local/tmp`. It creates one directory, `/data/local/tmp/tf_baseline_<pid>_<random>` by default, pushes only into that directory, and after a push has succeeded removes that directory with `rm -rf`. `--keep` leaves it. `/data/local/tmp` is shared with other processes; do not leave the JSONL there.
 
 `fold8-vk-baseline` is built by `vulkan_m1/build_android_lib.sh` next to `fold8-vk-chat`. It calls `tf_vk_chat_generate_messages` once per turn with the whole history, and appends the callback text as the assistant message. That is the same ABI the app uses. Replies are argmax; the chat ABI has no temperature argument.
 

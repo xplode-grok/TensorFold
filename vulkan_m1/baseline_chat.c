@@ -9,24 +9,38 @@ extern int tf_vk_chat_generate_messages(const char *model, const uint8_t *messag
 
 #define BLOB_MAX (1u << 20)
 #define BLOBS_TOTAL_MAX (8u << 20)
+#define REPLY_MAX (8u << 20)
 
 static char *reply;
 static size_t reply_len;
 static size_t reply_cap;
 static int reply_oom;
+static int reply_capped;
 static size_t blobs_total;
 
 static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
+    size_t chunk;
+    size_t new_len;
     (void)opaque;
-    if (reply_oom) return;
-    if (n > BLOBS_TOTAL_MAX) {
-        reply_oom = 1;
+    if (reply_oom || reply_capped) return;
+    // The callback passes the whole reply. The new piece is the suffix past reply_len.
+    if (n >= reply_len) {
+        chunk = n - reply_len;
+        if (chunk > REPLY_MAX - reply_len) {
+            reply_capped = 1;
+            return;
+        }
+        new_len = reply_len + chunk;
+    } else if (n > REPLY_MAX) {
+        reply_capped = 1;
         return;
+    } else {
+        new_len = n;
     }
-    if (n + 1 > reply_cap) {
+    if (new_len + 1 > reply_cap) {
         size_t cap = reply_cap ? reply_cap * 2 : 4096;
         char *grown;
-        while (cap < n + 1) cap *= 2;
+        while (cap < new_len + 1) cap *= 2;
         grown = (char *)realloc(reply, cap);
         if (!grown) {
             reply_oom = 1;
@@ -35,9 +49,9 @@ static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
         reply = grown;
         reply_cap = cap;
     }
-    memcpy(reply, bytes, n);
-    reply[n] = 0;
-    reply_len = n;
+    memcpy(reply, bytes, new_len);
+    reply[new_len] = 0;
+    reply_len = new_len;
 }
 
 static int read_u32(FILE *f, uint32_t *out) {
@@ -189,6 +203,7 @@ int main(int argc, char **argv) {
         int rc;
         reply_len = 0;
         reply_oom = 0;
+        reply_capped = 0;
         json = NULL;
         len = 0;
         cap = 0;
@@ -233,6 +248,11 @@ int main(int argc, char **argv) {
         if (reply && reply_len) fwrite(reply, 1, reply_len, stdout);
         fputc('\n', stdout);
         fflush(stdout);
+        if (reply_capped) {
+            fprintf(stderr, "reply cap exceeded\n");
+            rc_out = 1;
+            goto done;
+        }
         if (reply_oom) {
             fprintf(stderr, "reply allocation failed\n");
             rc_out = 1;

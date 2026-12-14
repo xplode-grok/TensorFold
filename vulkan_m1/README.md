@@ -108,7 +108,7 @@ Read by the library (`vk_engine.zig`, `vk_android_chat.zig`):
 | `TF_VK_PREFILL_CHUNK` | Prompt tokens per layer-major prefill chunk, 2 to 512 (off when unset or 0); see below |
 | `TF_VK_PRINT_IDS` | `1` prints each turn's generated token ids |
 | `TF_VK_BASELINE` | Exactly `1` records one JSON object per chat turn. Any other text is off. ReleaseFast and ReleaseSmall omit the recorder unless the build sets `TF_VK_BUILD_BASELINE=1` |
-| `TF_VK_BASELINE_JSONL` | Absolute path for those objects, created mode 0600 and opened without following a final symlink. Use the app's private directory. Unset or empty prints `VK_BASELINE_JSON` (logcat). The file is conversation-shape metadata; do not upload or back it up |
+| `TF_VK_BASELINE_JSONL` | Absolute path. Opened without following the final symlink, refused unless it is a regular file, then forced to mode 0600. `O_NOFOLLOW` does not cover a parent symlink. Use the app's private directory. Unset or empty prints `VK_BASELINE_JSON` (logcat). Conversation-shape metadata; do not upload or back it up |
 
 Read by the command-line binaries alone (`model40_main.zig`):
 
