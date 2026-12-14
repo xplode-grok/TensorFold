@@ -74,4 +74,9 @@ CLI
   -L "$VK_OUT_DIR" -ltensorfold_vulkan -Wl,-rpath,'$ORIGIN' \
   -o "$VK_OUT_DIR/fold8-vk-chat"
 
-ls -lh "$VK_OUT_DIR/libtensorfold_vulkan.so" "$VK_OUT_DIR/fold8-vk-chat"
+# One process, many turns: the baseline driver keeps the engine's prefix cache across the workload.
+"$CLANG28" -O2 "$ROOT/vulkan_m1/baseline_chat.c" \
+  -L "$VK_OUT_DIR" -ltensorfold_vulkan -Wl,-rpath,'$ORIGIN' \
+  -o "$VK_OUT_DIR/fold8-vk-baseline"
+
+ls -lh "$VK_OUT_DIR/libtensorfold_vulkan.so" "$VK_OUT_DIR/fold8-vk-chat" "$VK_OUT_DIR/fold8-vk-baseline"
