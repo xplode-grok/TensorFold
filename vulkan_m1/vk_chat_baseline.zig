@@ -1,7 +1,8 @@
 const std = @import("std");
 const prefix = @import("vk_prefix_match.zig");
+const baseline_options = @import("baseline_options");
 
-// Opt-in per-turn record. TF_VK_BASELINE unset or not "1" leaves this idle.
+// Opt-in per-turn record. Release builds omit it unless the build sets allow.
 pub const Sample = struct {
     turn: u32,
     prompt_tokens: usize,
@@ -38,13 +39,14 @@ const State = struct {
     early_err: ?[]const u8 = null,
 };
 
+// Process-wide and not thread-safe. The chat ABI runs one call at a time.
 var depth: u32 = 0;
 var st: State = .{};
 
 pub fn enabled() bool {
+    if (!baseline_options.allow) return false;
     const v = std.c.getenv("TF_VK_BASELINE") orelse return false;
-    const s = std.mem.span(v);
-    return s.len > 0 and s[0] == '1';
+    return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
 pub fn active() bool {
@@ -159,9 +161,19 @@ fn emit(sample: Sample) void {
         std.debug.print("VK_BASELINE_JSON {s}\n", .{line});
         return;
     }
-    const fd = std.c.open(path_c, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+    if (path[0] != '/') {
+        std.debug.print("VK_BASELINE_JSON_ERROR path\n", .{});
+        return;
+    }
+    const fd = std.c.open(path_c, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, @as(std.c.mode_t, 0o600));
     if (fd < 0) {
-        std.debug.print("VK_BASELINE_JSON {s}\n", .{line});
+        std.debug.print("VK_BASELINE_JSON_ERROR open\n", .{});
         return;
     }
     defer _ = std.c.close(fd);
@@ -321,15 +333,21 @@ test "vmhwm parser reads the kilobyte field" {
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-test "baseline flag is off unless the value starts with 1" {
+test "baseline env is exactly 1 and release builds ignore it" {
     _ = unsetenv("TF_VK_BASELINE");
     try std.testing.expect(!enabled());
     try std.testing.expectEqual(@as(c_int, 0), setenv("TF_VK_BASELINE", "0", 1));
     try std.testing.expect(!enabled());
     try std.testing.expectEqual(@as(c_int, 0), setenv("TF_VK_BASELINE", "", 1));
     try std.testing.expect(!enabled());
+    try std.testing.expectEqual(@as(c_int, 0), setenv("TF_VK_BASELINE", "10", 1));
+    try std.testing.expect(!enabled());
+    try std.testing.expectEqual(@as(c_int, 0), setenv("TF_VK_BASELINE", "12", 1));
+    try std.testing.expect(!enabled());
+    try std.testing.expectEqual(@as(c_int, 0), setenv("TF_VK_BASELINE", "1 ", 1));
+    try std.testing.expect(!enabled());
     try std.testing.expectEqual(@as(c_int, 0), setenv("TF_VK_BASELINE", "1", 1));
-    try std.testing.expect(enabled());
+    try std.testing.expectEqual(baseline_options.allow, enabled());
     _ = unsetenv("TF_VK_BASELINE");
     try std.testing.expect(!enabled());
 }

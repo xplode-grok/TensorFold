@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import shlex
 import statistics
 import struct
 import subprocess
@@ -37,6 +38,38 @@ def write_turns(workload, dest):
         buf += raw
     Path(dest).write_bytes(buf)
     return len(turns)
+
+
+def require_absolute(path, flag):
+    """Device paths that enter a shell must be absolute so quoting has a single root."""
+    if not path.startswith("/") or "\n" in path or "\x00" in path:
+        raise SystemExit(f"{flag} must be an absolute path")
+    return path.rstrip("/") or "/"
+
+
+def remote_shell(remote, jsonl, model_dir, max_tokens):
+    """One quoted shell command. Every interpolated value goes through shlex.quote."""
+    binary = remote + "/fold8-vk-baseline"
+    turns = remote + "/baseline_turns.bin"
+    return " && ".join([
+        f"cd {shlex.quote(remote)}",
+        f"rm -f {shlex.quote(jsonl)}",
+        f"chmod 755 {shlex.quote(binary)}",
+        " ".join([
+            f"LD_LIBRARY_PATH={shlex.quote(remote)}",
+            "TF_VK_BASELINE=1",
+            f"TF_VK_BASELINE_JSONL={shlex.quote(jsonl)}",
+            f"TF_VK_CHAT_MAX_TOKENS={shlex.quote(str(max_tokens))}",
+            shlex.quote(binary),
+            shlex.quote(model_dir),
+            shlex.quote(turns),
+        ]),
+    ])
+
+
+def cleanup_shell(paths):
+    """rm -f of the files this bench pushed, each path quoted."""
+    return "rm -f " + " ".join(shlex.quote(p) for p in paths)
 
 
 def adb(serial, args, check=True):
@@ -115,6 +148,18 @@ def self_check():
             raise SystemExit("count")
         if abba_order(2) != ["base", "head", "head", "base", "base", "head", "head", "base"]:
             raise SystemExit("abba")
+        try:
+            require_absolute("relative", "--remote-dir")
+            raise SystemExit("relative remote dir was accepted")
+        except SystemExit as err:
+            if "absolute" not in str(err):
+                raise
+        shell = remote_shell("/data/local/tmp", "/data/local/tmp/vk.jsonl", "/model;rm -rf /", "128")
+        if "'/model;rm -rf /'" not in shell or "&&" not in shell:
+            raise SystemExit(shell)
+        pushed = ["/data/local/tmp/libtensorfold_vulkan.so", "/data/local/tmp/vk.jsonl"]
+        if shlex.quote(pushed[1]) not in cleanup_shell(pushed):
+            raise SystemExit("cleanup")
         a = root / "a.jsonl"
         b = root / "b.jsonl"
         a.write_text('{"turn":1,"ttft_ms":10,"tokens_reused":0,"tokens_prefilled":30,"reset_reason":"cold"}\n{"turn":2,"ttft_ms":4,"tokens_reused":20,"tokens_prefilled":8,"reset_reason":"none"}\n', encoding="utf-8")
@@ -146,12 +191,17 @@ def main():
     parser.add_argument("--cooldown-s", type=float, default=0, help="Sleep between rounds. Use 300 for a thermal A/B.")
     parser.add_argument("--max-tokens", default="128")
     parser.add_argument("--dry-run", action="store_true", help="Write the turns file and print commands; do not call adb")
+    parser.add_argument("--keep", action="store_true", help="Leave the files this bench pushed on the device")
     args = parser.parse_args()
     if args.self_check:
         self_check()
         return
     if not args.model_dir:
         raise SystemExit("--model-dir is required")
+    if not str(args.max_tokens).isdigit():
+        raise SystemExit("--max-tokens must be an integer")
+    model_dir = require_absolute(args.model_dir, "--model-dir")
+    remote = require_absolute(args.remote_dir, "--remote-dir")
 
     two = args.base_lib or args.head_lib or args.base_bin or args.head_bin
     if two:
@@ -167,38 +217,44 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     turns_path = args.out / "baseline_turns.bin"
     nturns = write_turns(args.workload, turns_path)
-    remote = args.remote_dir.rstrip("/")
     pulled = []
     for index, (arm, lib, binary) in enumerate(rounds):
         jsonl = f"{remote}/vk_baseline_{index}_{arm}.jsonl"
-        shell = (
-            f"cd {remote} && rm -f {jsonl} && chmod 755 fold8-vk-baseline && "
-            f"LD_LIBRARY_PATH={remote} TF_VK_BASELINE=1 TF_VK_BASELINE_JSONL={jsonl} "
-            f"TF_VK_CHAT_MAX_TOKENS={args.max_tokens} "
-            f"./fold8-vk-baseline {args.model_dir} {remote}/baseline_turns.bin"
-        )
+        host_jsonl = args.out / f"round_{index}_{arm}.jsonl"
+        remote_files = [
+            f"{remote}/libtensorfold_vulkan.so",
+            f"{remote}/fold8-vk-baseline",
+            f"{remote}/baseline_turns.bin",
+            jsonl,
+        ]
+        shell = remote_shell(remote, jsonl, model_dir, args.max_tokens)
         plan = [
-            ["push", str(lib), f"{remote}/libtensorfold_vulkan.so"],
-            ["push", str(binary), f"{remote}/fold8-vk-baseline"],
-            ["push", str(turns_path), f"{remote}/baseline_turns.bin"],
+            ["push", "--", str(lib), remote_files[0]],
+            ["push", "--", str(binary), remote_files[1]],
+            ["push", "--", str(turns_path), remote_files[2]],
             ["shell", shell],
-            ["pull", jsonl, str(args.out / f"round_{index}_{arm}.jsonl")],
+            ["pull", "--", jsonl, str(host_jsonl)],
         ]
         print(f"round {index} arm {arm} turns {nturns}")
         for part in plan:
             print(" ", " ".join(part))
+        if not args.keep:
+            print(" ", "shell", cleanup_shell(remote_files))
         if args.dry_run:
             continue
-        for part in plan[:-1]:
-            done = adb(args.serial, part)
-            if done.stdout:
-                print(done.stdout, end="" if done.stdout.endswith("\n") else "\n")
-        host_jsonl = args.out / f"round_{index}_{arm}.jsonl"
-        done = adb(args.serial, ["pull", jsonl, str(host_jsonl)], check=False)
-        if done.returncode != 0:
-            print(done.stdout)
-            raise SystemExit(f"adb pull failed for round {index}")
-        pulled.append((arm, host_jsonl))
+        try:
+            for part in plan[:-1]:
+                done = adb(args.serial, part)
+                if done.stdout:
+                    print(done.stdout, end="" if done.stdout.endswith("\n") else "\n")
+            done = adb(args.serial, plan[-1], check=False)
+            if done.returncode != 0:
+                print(done.stdout)
+                raise SystemExit(f"adb pull failed for round {index}")
+            pulled.append((arm, host_jsonl))
+        finally:
+            if not args.keep:
+                adb(args.serial, ["shell", cleanup_shell(remote_files)], check=False)
         if args.cooldown_s and index + 1 < len(rounds):
             time.sleep(args.cooldown_s)
 

@@ -7,17 +7,31 @@
 extern int tf_vk_chat_generate_messages(const char *model, const uint8_t *messages, size_t len,
     void (*cb)(void *, const uint8_t *, size_t), void *ctx);
 
+#define BLOB_MAX (1u << 20)
+#define BLOBS_TOTAL_MAX (8u << 20)
+
 static char *reply;
 static size_t reply_len;
 static size_t reply_cap;
+static int reply_oom;
+static size_t blobs_total;
 
 static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
     (void)opaque;
+    if (reply_oom) return;
+    if (n > BLOBS_TOTAL_MAX) {
+        reply_oom = 1;
+        return;
+    }
     if (n + 1 > reply_cap) {
         size_t cap = reply_cap ? reply_cap * 2 : 4096;
+        char *grown;
         while (cap < n + 1) cap *= 2;
-        char *grown = (char *)realloc(reply, cap);
-        if (!grown) return;
+        grown = (char *)realloc(reply, cap);
+        if (!grown) {
+            reply_oom = 1;
+            return;
+        }
         reply = grown;
         reply_cap = cap;
     }
@@ -37,6 +51,7 @@ static char *read_blob(FILE *f) {
     uint32_t n = 0;
     char *s;
     if (read_u32(f, &n) != 0) return NULL;
+    if (n > BLOB_MAX || blobs_total > BLOBS_TOTAL_MAX || (size_t)n > BLOBS_TOTAL_MAX - blobs_total) return NULL;
     s = (char *)malloc((size_t)n + 1);
     if (!s) return NULL;
     if (n && fread(s, 1, n, f) != n) {
@@ -44,6 +59,7 @@ static char *read_blob(FILE *f) {
         return NULL;
     }
     s[n] = 0;
+    blobs_total += n;
     return s;
 }
 
@@ -70,7 +86,7 @@ static int append_json_str(char **buf, size_t *len, size_t *cap, const char *s) 
             add = "\\t";
             n = 2;
         } else if (*p < 0x20) {
-            n = (size_t)snprintf(tmp, sizeof tmp, "\\u%04x", *p);
+            n = (size_t)snprintf(tmp, sizeof tmp, "\\u%04x", (unsigned)*p);
         } else {
             tmp[0] = (char)*p;
         }
@@ -106,13 +122,28 @@ static int append_raw(char **buf, size_t *len, size_t *cap, const char *s) {
     return 0;
 }
 
+static void free_turns(char *system_text, char **users, char **assistants, uint32_t nusers) {
+    uint32_t i;
+    free(system_text);
+    if (users) {
+        for (i = 0; i < nusers; i++) free(users[i]);
+        free(users);
+    }
+    if (assistants) {
+        for (i = 0; i < nusers; i++) free(assistants[i]);
+        free(assistants);
+    }
+}
+
 int main(int argc, char **argv) {
-    FILE *f;
+    FILE *f = NULL;
     char *system_text = NULL;
     char **users = NULL;
     char **assistants = NULL;
+    char *json = NULL;
     uint32_t nusers = 0;
     uint32_t i;
+    int rc_out = 0;
     const char *model;
     if (argc != 3) {
         fprintf(stderr, "usage: fold8-vk-baseline <model_dir> <turns.bin>\n");
@@ -127,70 +158,100 @@ int main(int argc, char **argv) {
     system_text = read_blob(f);
     if (!system_text) {
         fprintf(stderr, "turns file: missing system blob\n");
-        fclose(f);
-        return 2;
+        rc_out = 2;
+        goto done;
     }
     if (read_u32(f, &nusers) != 0 || nusers == 0 || nusers > 64) {
         fprintf(stderr, "turns file: bad count\n");
-        free(system_text);
-        fclose(f);
-        return 2;
+        rc_out = 2;
+        goto done;
     }
     users = (char **)calloc(nusers, sizeof(char *));
     assistants = (char **)calloc(nusers, sizeof(char *));
-    if (!users || !assistants) return 1;
+    if (!users || !assistants) {
+        rc_out = 1;
+        goto done;
+    }
     for (i = 0; i < nusers; i++) {
         users[i] = read_blob(f);
         if (!users[i]) {
             fprintf(stderr, "turns file: short read at turn %u\n", i + 1);
-            fclose(f);
-            return 2;
+            rc_out = 2;
+            goto done;
         }
     }
     fclose(f);
+    f = NULL;
 
     for (i = 0; i < nusers; i++) {
-        char *json = NULL;
         size_t len = 0, cap = 0;
         uint32_t k;
         int rc;
         reply_len = 0;
-        if (append_raw(&json, &len, &cap, "[") != 0) return 1;
-        if (system_text[0]) {
-            if (append_raw(&json, &len, &cap, "{\"role\":\"system\",\"content\":") != 0) return 1;
-            if (append_json_str(&json, &len, &cap, system_text) != 0) return 1;
-            if (append_raw(&json, &len, &cap, "}") != 0) return 1;
+        reply_oom = 0;
+        json = NULL;
+        len = 0;
+        cap = 0;
+        if (append_raw(&json, &len, &cap, "[") != 0) {
+            rc_out = 1;
+            goto done;
         }
-        for (k = 0; k <= i; k++) {
-            if (len > 1 && append_raw(&json, &len, &cap, ",") != 0) return 1;
-            if (append_raw(&json, &len, &cap, "{\"role\":\"user\",\"content\":") != 0) return 1;
-            if (append_json_str(&json, &len, &cap, users[k]) != 0) return 1;
-            if (append_raw(&json, &len, &cap, "}") != 0) return 1;
-            if (k < i && assistants[k]) {
-                if (append_raw(&json, &len, &cap, ",{\"role\":\"assistant\",\"content\":") != 0) return 1;
-                if (append_json_str(&json, &len, &cap, assistants[k]) != 0) return 1;
-                if (append_raw(&json, &len, &cap, "}") != 0) return 1;
+        if (system_text[0]) {
+            if (append_raw(&json, &len, &cap, "{\"role\":\"system\",\"content\":") != 0 ||
+                append_json_str(&json, &len, &cap, system_text) != 0 ||
+                append_raw(&json, &len, &cap, "}") != 0) {
+                rc_out = 1;
+                goto done;
             }
         }
-        if (append_raw(&json, &len, &cap, "]") != 0) return 1;
+        for (k = 0; k <= i; k++) {
+            if ((len > 1 && append_raw(&json, &len, &cap, ",") != 0) ||
+                append_raw(&json, &len, &cap, "{\"role\":\"user\",\"content\":") != 0 ||
+                append_json_str(&json, &len, &cap, users[k]) != 0 ||
+                append_raw(&json, &len, &cap, "}") != 0) {
+                rc_out = 1;
+                goto done;
+            }
+            if (k < i && assistants[k]) {
+                if (append_raw(&json, &len, &cap, ",{\"role\":\"assistant\",\"content\":") != 0 ||
+                    append_json_str(&json, &len, &cap, assistants[k]) != 0 ||
+                    append_raw(&json, &len, &cap, "}") != 0) {
+                    rc_out = 1;
+                    goto done;
+                }
+            }
+        }
+        if (append_raw(&json, &len, &cap, "]") != 0) {
+            rc_out = 1;
+            goto done;
+        }
         fprintf(stderr, "BASELINE_TURN %u bytes %zu\n", i + 1, len);
         rc = tf_vk_chat_generate_messages(model, (const uint8_t *)json, len, on_tok, NULL);
         free(json);
+        json = NULL;
         fprintf(stdout, "=== TURN %u rc %d ===\n", i + 1, rc);
         if (reply && reply_len) fwrite(reply, 1, reply_len, stdout);
         fputc('\n', stdout);
         fflush(stdout);
-        if (rc != 0) return rc;
+        if (reply_oom) {
+            fprintf(stderr, "reply allocation failed\n");
+            rc_out = 1;
+            goto done;
+        }
+        if (rc != 0) {
+            rc_out = rc;
+            goto done;
+        }
         assistants[i] = reply ? strdup(reply) : strdup("");
-        if (!assistants[i]) return 1;
+        if (!assistants[i]) {
+            rc_out = 1;
+            goto done;
+        }
     }
+done:
+    if (f) fclose(f);
+    free(json);
     free(reply);
-    free(system_text);
-    for (i = 0; i < nusers; i++) {
-        free(users[i]);
-        free(assistants[i]);
-    }
-    free(users);
-    free(assistants);
-    return 0;
+    free_turns(system_text, users, assistants, nusers);
+    return rc_out;
 }

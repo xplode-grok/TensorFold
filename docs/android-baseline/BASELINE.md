@@ -18,7 +18,7 @@ Otherwise `reset()` runs and the turn prefills from the first token. The check i
 
 ## Default path
 
-`TF_VK_BASELINE` is off unless the value starts with `1`, the same rule as `TF_VK_LOGITS_SHA` and `TF_VK_DISABLE_PREFIX_REUSE`. Unset, empty, or any other value does not open a file, does not print `VK_BASELINE_JSON`, and does not read expert-cache counters.
+`TF_VK_BASELINE` is off unless the value is exactly `1`. `10`, `12`, and `1 ` do not enable it. ReleaseFast and ReleaseSmall compile the recorder out, so a release library cannot turn it on with the environment variable. `build_android_lib.sh` writes that option: the default is off, and `TF_VK_BUILD_BASELINE=1` compiles it in for a measurement build. Debug and ReleaseSafe host tests keep the env switch. Unset or any other value does not open a file, does not print `VK_BASELINE_JSON`, and does not read expert-cache counters.
 
 The reuse branch is still this statement:
 
@@ -32,7 +32,9 @@ One `getenv` of `TF_VK_BASELINE` runs on entry either way. It does not change to
 
 ## JSONL fields
 
-One object per turn, when the flag is on. `TF_VK_BASELINE_JSONL` is the output path (append). If that variable is unset or empty, the line is printed as `VK_BASELINE_JSON` followed by the object, which is what logcat shows for a device process.
+One object per turn, when the flag is on and the build includes the recorder. `TF_VK_BASELINE_JSONL` must be an absolute path. The file is created mode 0600 and opened with `O_NOFOLLOW` and `O_CLOEXEC`. Put it in the app's private directory, not on shared storage. A relative path or a failed open prints `VK_BASELINE_JSON_ERROR` and does not write the record. If the variable is unset or empty, the line is printed as `VK_BASELINE_JSON` followed by the object, which is what logcat shows for a device process.
+
+The JSONL is conversation-shape metadata: turn length, how much of the prompt was reused, and where a prefix diverged. Keep it out of uploads, bug reports, and backups.
 
 | Field | Meaning |
 |---|---|
@@ -71,12 +73,10 @@ The trim scenario keeps a leading system message, drops the oldest other message
 
 ### Run
 
-Zig 0.17.0 (`ZIG` if `zig` is not that version). The script downloads the Apache-2.0 tokenizer from `RadixArk/Qwen4-35B-A3B-NVFP4` at `b5e5f103d0413640b83981af5b9cb932fd0e6d53` into `vulkan_m1/out/qwen4-tokenizer` (gitignored). The model repo stores `tokenizer.json` under `tokenizer-compat/`; the script also copies it to the directory root, which is where `loadTokenizer` reads it. The template used is `tokenizer-compat/chat_template.jinja`.
+Zig 0.17.0 (`ZIG` if `zig` is not that version). The script downloads the Apache-2.0 tokenizer from `RadixArk/Qwen4-35B-A3B-NVFP4` at `b5e5f103d0413640b83981af5b9cb932fd0e6d53` into `vulkan_m1/out/qwen4-tokenizer` (gitignored) over HTTPS only, then checks sha256 and stops if a file does not match: `tokenizer_config.json` `905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15`, `chat_template.jinja` `33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0`, `tokenizer.json` `acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e`. The model repo stores `tokenizer.json` under `tokenizer-compat/`; the script also copies it to the directory root, which is where `loadTokenizer` reads it. The template used is `tokenizer-compat/chat_template.jinja`.
 
 ```sh
 sh vulkan_m1/prefix_roundtrip.sh
-zig test vulkan_m1/vk_prefix_match.zig
-zig test -lc vulkan_m1/vk_chat_baseline.zig
 ```
 
 The script runs those tests, then the study.
@@ -109,7 +109,7 @@ Canonical in-context replies in this set did not break the check, including code
 
 ## Device benchmark
 
-`vulkan_m1/baseline_bench.py` pushes `libtensorfold_vulkan.so` and `fold8-vk-baseline`, runs the fixed 12-turn workload in `vulkan_m1/baseline_workload.json` inside one process, pulls the JSONL, and prints median TTFT and reuse by turn index.
+`vulkan_m1/baseline_bench.py` pushes `libtensorfold_vulkan.so` and `fold8-vk-baseline`, runs the fixed 12-turn workload in `vulkan_m1/baseline_workload.json` inside one process, pulls the JSONL, and prints median TTFT and reuse by turn index. `--model-dir` and `--remote-dir` must be absolute device paths. The script quotes every value it places in the remote shell. After each round it deletes the library, the driver, the turns file, and the JSONL it wrote under `--remote-dir` (default `/data/local/tmp`, which other processes can read). `--keep` leaves those files. Do not leave the JSONL on shared storage.
 
 `fold8-vk-baseline` is built by `vulkan_m1/build_android_lib.sh` next to `fold8-vk-chat`. It calls `tf_vk_chat_generate_messages` once per turn with the whole history, and appends the callback text as the assistant message. That is the same ABI the app uses. Replies are argmax; the chat ABI has no temperature argument.
 
@@ -150,4 +150,6 @@ python3 vulkan_m1/baseline_bench.py --self-check
 
 The Android library does link on a Linux host. `build_android_lib.sh` with Zig 0.17.0, NDK r27c (`NDK_HOST_TAG=linux-x86_64`), and API 28 produced `libtensorfold_vulkan.so`, `fold8-vk-chat`, and `fold8-vk-baseline` for aarch64. That build was not installed on a device and was not run.
 
-`VK_CHAT_PROFILE` and `VK_CHAT_DONE` still print when the flag is off. The JSONL is the per-turn record to keep.
+`VK_CHAT_PROFILE` and `VK_CHAT_DONE` still print when the flag is off. The JSONL is the per-turn record to keep, and it must stay out of uploads and backups.
+
+`TF_VK_PRINT_IDS` prints generated token ids and `TF_VK_LOGITS_SHA` prints a logits hash. Those flags are unchanged here. A later phase should gate them the same way as this recorder: exact `1`, and off in release builds unless the build opts in.
