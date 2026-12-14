@@ -11,6 +11,13 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
 "$CLANG28" -O3 -fPIC -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0_pic.o"
 "$CLANG28" -O3 -fPIC -march=armv8.2-a+fp16 -c "$ROOT/vulkan_m1/vk_hmx_bridge.c" -o "$VK_OUT_DIR/vk_hmx_bridge_pic.o"
 
+# ReleaseFast leaves the recorder out unless TF_VK_BUILD_BASELINE=1.
+if [ "${TF_VK_BUILD_BASELINE:-0}" = "1" ]; then
+  printf 'pub const allow: bool = true;\n' > "$VK_OUT_DIR/baseline_options.zig"
+else
+  printf 'pub const allow: bool = false;\n' > "$VK_OUT_DIR/baseline_options.zig"
+fi
+
 "$ZIG" build-lib -dynamic --name tensorfold_vulkan -O ReleaseFast \
   -target aarch64-linux-android \
   -mcpu baseline \
@@ -21,7 +28,7 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
   -lc -lvulkan -lm \
   "$VK_OUT_DIR/vk_layer0_pic.o" \
   "$VK_OUT_DIR/vk_hmx_bridge_pic.o" \
-  --dep qwen4 --dep hybrid_ngram --dep tokenizer --dep template \
+  --dep qwen4 --dep hybrid_ngram --dep tokenizer --dep template --dep baseline_options \
   -Mroot="$ROOT/vulkan_m1/vk_android_chat.zig" \
   --dep core --dep hybrid_ngram --dep sys \
   -Mqwen4="$ROOT/zig/qwen4_family.zig" \
@@ -38,6 +45,7 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
   -Mprofile="$ROOT/zig/src/core/profile.zig" \
   -Msave_guard="$ROOT/zig/src/core/save_guard.zig" \
   -Mcheckpoint_config="$ROOT/zig/src/core/checkpoint_config.zig" \
+  -Mbaseline_options="$VK_OUT_DIR/baseline_options.zig" \
   -z max-page-size=16384 -z common-page-size=16384 \
   -femit-bin="$VK_OUT_DIR/libtensorfold_vulkan.so"
 
@@ -74,4 +82,9 @@ CLI
   -L "$VK_OUT_DIR" -ltensorfold_vulkan -Wl,-rpath,'$ORIGIN' \
   -o "$VK_OUT_DIR/fold8-vk-chat"
 
-ls -lh "$VK_OUT_DIR/libtensorfold_vulkan.so" "$VK_OUT_DIR/fold8-vk-chat"
+# One process, many turns: the baseline driver keeps the engine's prefix cache across the workload.
+"$CLANG28" -O2 "$ROOT/vulkan_m1/baseline_chat.c" \
+  -L "$VK_OUT_DIR" -ltensorfold_vulkan -Wl,-rpath,'$ORIGIN' \
+  -o "$VK_OUT_DIR/fold8-vk-baseline"
+
+ls -lh "$VK_OUT_DIR/libtensorfold_vulkan.so" "$VK_OUT_DIR/fold8-vk-chat" "$VK_OUT_DIR/fold8-vk-baseline"

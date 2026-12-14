@@ -2,6 +2,8 @@ const std = @import("std");
 const tok = @import("tokenizer");
 const template = @import("template");
 const engine_mod = @import("vk_engine.zig");
+const chat_render = @import("vk_chat_render.zig");
+const baseline = @import("vk_chat_baseline.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
@@ -13,42 +15,6 @@ fn nowNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
-
-const RenderedPrompt = struct {
-    s: []u8,
-    spans: []template.Span,
-    fn deinit(p: *RenderedPrompt, a: std.mem.Allocator) void {
-        a.free(p.s);
-        a.free(p.spans);
-    }
-};
-
-fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []const u8) !RenderedPrompt {
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const temp = arena.allocator();
-    const messages = try std.json.parseFromSlice(std.json.Value, temp, json, .{ .allocate = .alloc_always });
-    if (messages.value != .array) return error.InvalidChatMessages;
-    const text = blk: {
-        for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
-            const path = try std.fs.path.join(temp, &.{ dir, name });
-            if (std.Io.Dir.cwd().readFileAlloc(io, path, temp, .limited(16 << 20))) |v| break :blk v else |_| {}
-        }
-        return error.NoChatTemplate;
-    };
-    const config_path = try std.fs.path.join(temp, &.{ dir, "tokenizer_config.json" });
-    const config = try std.Io.Dir.cwd().readFileAlloc(io, config_path, temp, .limited(16 << 20));
-    const specials = try std.json.parseFromSlice(std.json.Value, temp, config, .{ .allocate = .alloc_always });
-    var compiled = try template.compile(temp, text, null);
-    defer compiled.deinit();
-    var context: std.json.ObjectMap = .empty;
-    defer context.deinit(temp);
-    try context.put(temp, "enable_thinking", .{ .bool = false });
-    const result = try template.renderMarked(temp, &compiled, messages.value, .null, .{ .object = context }, specials.value, true, null, null);
-    const own = try a.dupe(u8, result.s);
-    errdefer a.free(own);
-    return .{ .s = own, .spans = try a.dupe(template.Span, result.spans) };
 }
 
 export fn tf_chat_stop() void {
@@ -72,12 +38,15 @@ export fn tf_vk_chat_generate_messages(model: [*:0]const u8, messages: [*]const 
 }
 
 fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
+    baseline.enter();
+    defer baseline.leave();
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    var prompt = renderMessages(a, threaded.io(), std.mem.span(model), messages[0..len]) catch |err| {
+    var prompt = chat_render.renderMessages(a, threaded.io(), std.mem.span(model), messages[0..len]) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_TEMPLATE_ERROR {s}\n", .{name});
+        if (baseline.active()) baseline.fail(name, false);
         if (!silent_on_vk_fail) callback(ctx, name.ptr, name.len);
         return 1;
     };
@@ -86,12 +55,15 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
 }
 
 fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const template.Span, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
+    baseline.enter();
+    defer baseline.leave();
     const tls: *volatile u8 = &tls_anchor;
     tls.* = 1;
     stopped.store(false, .release);
     run(std.mem.span(model), prompt, spans, callback, ctx) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_ERROR {s}\n", .{name});
+        var did_reset = false;
         if (cached_engine) |existing| {
             if (err == error.HmxGemmFailed or err == error.VkSubmitFailed or err == error.VkBeginFailed) {
                 existing.deinit();
@@ -99,8 +71,10 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
             } else {
                 existing.stepped_len = 0;
                 existing.reset();
+                did_reset = true;
             }
         }
+        if (baseline.active()) baseline.fail(name, did_reset);
         if (silent_on_vk_fail and (err == error.VkOpenFailed or err == error.VkAllocFailed)) return -2;
         callback(ctx, name.ptr, name.len);
         return 1;
@@ -126,6 +100,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         break :blk 2048;
     };
     const prompt_cap: usize = @as(usize, want_max_ctx) -| 256;
+    if (baseline.active()) baseline.notePrompt(ids.len);
     if (ids.len == 0 or ids.len > prompt_cap) return error.PromptTooLong;
 
     const max_tokens_req: usize = if (std.c.getenv("TF_VK_CHAT_MAX_TOKENS")) |v|
@@ -143,6 +118,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const want_chunk: u32 = engine_mod.envPrefillChunk();
     const want_cache_mb: ?usize = engine_mod.envCacheMb();
     const t_load0 = nowNs();
+    var settings_changed = false;
     const eng = blk: {
         if (cached_engine) |existing| {
             if (std.mem.eql(u8, existing.model_dir, model) and
@@ -156,6 +132,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             }
             existing.deinit();
             cached_engine = null;
+            if (baseline.active()) settings_changed = true;
         }
         const created = try engine_mod.VkQwen4Engine.open(a, io, model, want_max_ctx);
         cached_engine = created;
@@ -171,6 +148,15 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
+    if (baseline.active()) baseline.observeGate(.{
+        .disable_reuse = disable_reuse,
+        .prev_len = prev_len,
+        .ids = ids,
+        .stepped = eng.stepped_ids[0..prev_len],
+        .has_mtp = eng.has_mtp,
+        .mtp_pos = eng.mtp_pos,
+        .settings_changed = settings_changed,
+    }, eng.ec.hits, eng.ec.misses, eng.ec.loads);
     if (!disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
         prefill_start = prev_len;
         if (eng.has_mtp) {
@@ -224,6 +210,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                     }
                 }
                 std.debug.print("VK_TEACHER_GATE_DONE prefill={d} eval={d} hmx={d}\n", .{ pf_n, tlen - pf_n, @intFromBool(eng.hmx_prefill) });
+                if (baseline.active()) baseline.finish(prefill_start, tlen -| prefill_start, prefill_start != 0, 0, 0, 0, eng.ec.hits, eng.ec.misses, eng.ec.loads);
                 return;
             }
         }
@@ -422,4 +409,5 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
     });
+    if (baseline.active()) baseline.finish(prefill_start, ids.len - prefill_start, prefill_start != 0, t_first, prefill_tps, dec_tps, eng.ec.hits, eng.ec.misses, eng.ec.loads);
 }

@@ -1,0 +1,17 @@
+{
+  "system": "You are a terse assistant.",
+  "turns": [
+    "What is the capital of Finland? Answer in one short sentence.",
+    "What country is it in?",
+    "Name one neighboring country in one word.",
+    "Write a Zig function that swaps two u32 values. Keep it short.",
+    "Add a one-line comment above the swap.",
+    "Reply with only a thumbs-up emoji.",
+    "Translate \"good morning\" into Thai.",
+    "Give two short bullet points about rain.",
+    "What is 17 times 3?",
+    "Quote this exactly, including the double spaces: a  b  c",
+    "One sentence about the sea.",
+    "Reply with the single word done."
+  ]
+}

@@ -18,6 +18,9 @@ shaders were written for that GPU; others are untested.
 | `shaders/*.comp` | The GLSL compute shaders (`*_m2` run two token positions in one pass, `*q4*` read 4-bit dense weights) |
 | `vk_engine.zig` | The model: loading, the expert cache and its reader threads, prefill, decode and the draft head |
 | `vk_android_chat.zig` | The exported C ABI: chat template, tokenizer, prefix reuse between turns, token callback |
+| `vk_chat_render.zig` | The chat-template render that ABI uses |
+| `vk_chat_baseline.zig` | Optional per-turn JSONL (`TF_VK_BASELINE=1`) |
+| `prefix_roundtrip.zig`, `baseline_bench.py` | Host prefix study and the on-device multi-turn driver. See [docs/android-baseline/BASELINE.md](../docs/android-baseline/BASELINE.md) |
 | `tensor_bytes.zig` | Byte ranges of checkpoint tensors for the loaders |
 | `model40_main.zig`, `layer0_main.zig` | Command-line test binaries: the whole model, and layer 0 against a CPU reference |
 | `requant_mtp_nvfp4.py` | Makes the draft-head file (below) |
@@ -104,6 +107,8 @@ Read by the library (`vk_engine.zig`, `vk_android_chat.zig`):
 | `TF_VK_LOGITS_SHA` | `1` prints a hash of each turn's logits (`verify_gpu_refs.sh`) |
 | `TF_VK_PREFILL_CHUNK` | Prompt tokens per layer-major prefill chunk, 2 to 512 (off when unset or 0); see below |
 | `TF_VK_PRINT_IDS` | `1` prints each turn's generated token ids |
+| `TF_VK_BASELINE` | Exactly `1` records one JSON object per chat turn. Any other text is off. ReleaseFast and ReleaseSmall omit the recorder unless the build sets `TF_VK_BUILD_BASELINE=1` |
+| `TF_VK_BASELINE_JSONL` | Absolute path. Opened without following the final symlink, refused unless it is a regular file, then forced to mode 0600. `O_NOFOLLOW` does not cover a parent symlink. Use the app's private directory. Unset or empty prints `VK_BASELINE_JSON` (logcat). Conversation-shape metadata; do not upload or back it up |
 
 Read by the command-line binaries alone (`model40_main.zig`):
 
