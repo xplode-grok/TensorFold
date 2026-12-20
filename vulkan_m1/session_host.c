@@ -17,6 +17,7 @@ int main(void) {
     memset(&stats, 0, sizeof(stats));
     if (sizeof(tf_vk_session *) == 0) return 1;
     if (cb == NULL) return 1;
+    /* Runtime calls need the aarch64 Android .so, which this host cannot load. */
     (void)tf_vk_open;
     (void)tf_vk_chat;
     (void)tf_vk_reset;

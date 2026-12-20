@@ -41,20 +41,24 @@ fn fill(dst: ?*StatsC, src: session.Stats) void {
 }
 
 fn parseCtx(opts_json: ?[*:0]const u8, fallback: u32) u32 {
-    const raw = opts_json orelse return fallback;
+    const raw = opts_json orelse return session.clampContext(fallback);
     const s = std.mem.span(raw);
     const key = "\"max_ctx\"";
-    const at = std.mem.indexOf(u8, s, key) orelse return fallback;
+    const at = std.mem.indexOf(u8, s, key) orelse return session.clampContext(fallback);
     var i = at + key.len;
     while (i < s.len and (s[i] == ' ' or s[i] == ':')) i += 1;
-    const v = std.fmt.parseInt(u32, s[i..@min(s.len, i + 8)], 10) catch return fallback;
-    return @max(@as(u32, 256), @min(@as(u32, 4096), v));
+    const v = std.fmt.parseInt(u32, s[i..@min(s.len, i + 8)], 10) catch return session.clampContext(fallback);
+    return session.clampContext(v);
 }
 
-export fn tf_vk_open(model_dir: [*:0]const u8, context: u32, opts_json: ?[*:0]const u8, stats: ?*StatsC) ?*rtmod.Runtime {
+export fn tf_vk_open(model_dir: ?[*:0]const u8, context: u32, opts_json: ?[*:0]const u8, stats: ?*StatsC) ?*rtmod.Runtime {
+    const dir = model_dir orelse {
+        fill(stats, .{ .error_name = "InvalidModelDir" });
+        return null;
+    };
     const a = std.heap.c_allocator;
-    const ctx = parseCtx(opts_json, if (context == 0) 2048 else context);
-    const rt = rtmod.Runtime.open(a, std.mem.span(model_dir), ctx, 768 << 20) catch |err| {
+    const ctx = parseCtx(opts_json, context);
+    const rt = rtmod.Runtime.open(a, std.mem.span(dir), ctx, 768 << 20) catch |err| {
         var st = session.Stats{ .error_name = @errorName(err) };
         fill(stats, st);
         _ = &st;

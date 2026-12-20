@@ -29,6 +29,7 @@ pub const Runtime = struct {
     threaded: std.Io.Threaded,
 
     pub fn open(a: std.mem.Allocator, model_dir: []const u8, max_ctx: u32, budget: usize) !*Runtime {
+        const ctx = session.clampContext(max_ctx);
         const rt = try a.create(Runtime);
         errdefer a.destroy(rt);
         rt.threaded = std.Io.Threaded.init(a, .{});
@@ -39,14 +40,14 @@ pub const Runtime = struct {
         errdefer tokenizer.deinit();
         var loaded = try chat_render.load(a, rt.io, model_dir);
         errdefer loaded.deinit(a);
-        const eng = try engine_mod.VkQwen4Engine.open(a, rt.io, model_dir, max_ctx);
+        const eng = try engine_mod.VkQwen4Engine.open(a, rt.io, model_dir, ctx);
         errdefer eng.deinit();
         rt.model_dir = try a.dupe(u8, model_dir);
         rt.tokenizer = tokenizer;
         rt.loaded = loaded;
         rt.eng = eng;
         rt.ring = snap.Ring.init(a, budget);
-        rt.max_ctx = max_ctx;
+        rt.max_ctx = ctx;
         rt.max_new_default = 256;
         rt.stop = std.atomic.Value(bool).init(false);
         rt.mutex = .init;
@@ -58,6 +59,7 @@ pub const Runtime = struct {
     }
 
     pub fn close(rt: *Runtime) void {
+        rt.mutex.lockUncancelable(rt.io);
         const a = rt.a;
         rt.ring.deinit();
         rt.eng.deinit();
@@ -67,11 +69,14 @@ pub const Runtime = struct {
         rt.said.deinit(a);
         rt.stream.deinit(a);
         a.free(rt.model_dir);
+        rt.mutex.unlock(rt.io);
         rt.threaded.deinit();
         a.destroy(rt);
     }
 
     pub fn reset(rt: *Runtime) void {
+        rt.mutex.lockUncancelable(rt.io);
+        defer rt.mutex.unlock(rt.io);
         rt.eng.reset();
         rt.stream.clearRetainingCapacity();
         rt.said.clearRetainingCapacity();
@@ -113,16 +118,27 @@ fn encodeRendered(rt: *Runtime, rendered: chat_render.RenderedPrompt) ![]u32 {
 
 fn capture(rt: *Runtime, pinned: bool) void {
     const captured = ckpt.capture(rt.a, rt.eng, pinned) catch return;
-    rt.ring.put(captured) catch {
-        var tmp = captured;
-        tmp.deinit(rt.a);
-    };
+    rt.ring.put(captured) catch {};
+}
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn invalidateTurn(rt: *Runtime) void {
+    ckpt.invalidate(rt.eng);
+    rt.stream.clearRetainingCapacity();
+    rt.said.clearRetainingCapacity();
+    rt.ring.clear();
 }
 
 pub fn chat(rt: *Runtime, text: []const u8, max_new_in: i32, temperature: f32, cb: ?PieceFn, user: ?*anyopaque, stats: *session.Stats) !void {
     rt.mutex.lockUncancelable(rt.io);
     defer rt.mutex.unlock(rt.io);
     rt.stop.store(false, .release);
+    const t0 = nowNs();
     if (temperature != 0) return error.UnsupportedTemperature;
     const max_new: usize = if (max_new_in <= 0) rt.max_new_default else @intCast(max_new_in);
     if (max_new == 0 or max_new > 2048) return error.InvalidSteps;
@@ -145,7 +161,11 @@ pub fn chat(rt: *Runtime, text: []const u8, max_new_in: i32, temperature: f32, c
         }
     }
 
-    const turn = try session.planTurn(rt.a, rt.said.items, rendered.s, rt.stream.items, rendered_ids, suffix_ids, rt.eng.stepped_ids[0..rt.eng.stepped_len], &rt.ring, false);
+    const live_n = snap.steppedCopyLen(rt.eng.stepped_len, rt.eng.stepped_ids.len) catch {
+        invalidateTurn(rt);
+        return error.SteppedLenOverflow;
+    };
+    const turn = try session.planTurn(rt.a, rt.said.items, rendered.s, rt.stream.items, rendered_ids, suffix_ids, rt.eng.stepped_ids[0..live_n], &rt.ring, false);
     defer rt.a.free(turn.ids);
     const cap: usize = @as(usize, rt.max_ctx) -| 256;
     if (turn.ids.len == 0 or turn.ids.len > cap) return error.PromptTooLong;
@@ -153,16 +173,19 @@ pub fn chat(rt: *Runtime, text: []const u8, max_new_in: i32, temperature: f32, c
     switch (turn.action) {
         .reuse_live => {},
         .restore => ckpt.restore(rt.eng, &rt.ring.slots.items[turn.checkpoint_index.?]) catch {
-            ckpt.invalidate(rt.eng);
+            invalidateTurn(rt);
             return error.SnapshotRestoreFailed;
         },
         .rebuild => rt.eng.reset(),
     }
+    errdefer invalidateTurn(rt);
     const start = if (turn.action == .rebuild) 0 else turn.resume_pos;
     stats.prompt_tokens = @intCast(turn.ids.len);
     stats.reused_tokens = @intCast(start);
     stats.cache_hit = turn.action;
+    const t_prefill0 = nowNs();
     var next_tok = try prefill.feed(rt.eng, turn.ids, start, &rt.stop);
+    const t_prefilled = nowNs();
     capture(rt, false);
 
     const eos_im_end = rt.tokenizer.specialTokenId("<|im_end|>");
@@ -178,6 +201,7 @@ pub fn chat(rt: *Runtime, text: []const u8, max_new_in: i32, temperature: f32, c
         try generated.append(rt.a, next_tok);
         const decoded = try rt.tokenizer.decode(rt.a, generated.items, true);
         defer rt.a.free(decoded);
+        if (stats.ttft_ms == 0) stats.ttft_ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1_000_000.0;
         if (cb) |piece| {
             if (decoded.len > emitted) {
                 if (piece(user, decoded[emitted..].ptr, decoded.len - emitted) != 0) {
@@ -216,6 +240,12 @@ pub fn chat(rt: *Runtime, text: []const u8, max_new_in: i32, temperature: f32, c
         try rt.stream.appendSlice(rt.a, close_ids);
     }
     capture(rt, false);
+    const t_done = nowNs();
+    const prefill_ms = (t_prefilled - t_prefill0) / 1_000_000;
+    const fed = turn.ids.len - start;
+    stats.prefill_tps = if (prefill_ms > 0) @as(f64, @floatFromInt(fed)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0;
+    const dec_ms = (t_done - t_prefilled) / 1_000_000;
+    stats.decode_tps = if (generated.items.len > 1 and dec_ms > 0) @as(f64, @floatFromInt(generated.items.len - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0;
     stats.context_tokens = rt.eng.stepped_len;
     stats.snapshot_count = @intCast(rt.ring.slots.items.len);
     stats.snapshot_bytes = rt.ring.used;

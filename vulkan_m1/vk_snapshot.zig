@@ -28,6 +28,8 @@ pub const Snapshot = struct {
     }
 };
 
+pub const max_slots: usize = 32;
+
 pub const Ring = struct {
     a: std.mem.Allocator,
     slots: std.ArrayList(Snapshot) = .empty,
@@ -50,40 +52,49 @@ pub const Ring = struct {
         return buf[0..n];
     }
 
+    // Takes ownership of `snap`. Success stores it. Failure frees it. Callers must not deinit after put.
     pub fn put(r: *Ring, snap: Snapshot) !void {
-        errdefer {
-            var tmp = snap;
-            tmp.deinit(r.a);
-        }
-        try r.evictFor(snap.bytes(), snap.pinned);
-        try r.slots.append(r.a, snap);
-        r.used += snap.bytes();
+        var owned = snap;
+        errdefer owned.deinit(r.a);
+        if (r.slots.items.len >= max_slots) try r.evictOneUnpinned();
+        try r.evictFor(owned.bytes(), owned.pinned);
+        try r.slots.append(r.a, owned);
+        r.used += owned.bytes();
     }
 
+    // Drops unpinned slots in place so OOM cannot discard a pinned prefix or leak `used`.
     pub fn clear(r: *Ring) void {
-        var keep: std.ArrayList(Snapshot) = .empty;
+        var w: usize = 0;
         var kept_used: usize = 0;
         for (r.slots.items) |s| {
             if (s.pinned) {
-                keep.append(r.a, s) catch {
-                    var tmp = s;
-                    tmp.deinit(r.a);
-                    continue;
-                };
+                r.slots.items[w] = s;
                 kept_used += s.bytes();
+                w += 1;
             } else {
                 var tmp = s;
                 tmp.deinit(r.a);
             }
         }
-        r.slots.deinit(r.a);
-        r.slots = keep;
+        r.slots.items.len = w;
         r.used = kept_used;
+    }
+
+    fn evictOneUnpinned(r: *Ring) !void {
+        for (r.slots.items, 0..) |s, i| {
+            if (!s.pinned) {
+                r.used -= s.bytes();
+                var gone = r.slots.orderedRemove(i);
+                gone.deinit(r.a);
+                return;
+            }
+        }
+        return error.SnapshotBudget;
     }
 
     fn evictFor(r: *Ring, need: usize, pin_new: bool) !void {
         _ = pin_new;
-        while (r.slots.items.len > 0 and r.used + need > r.budget) {
+        while (r.slots.items.len > 0 and (r.used + need > r.budget or r.slots.items.len >= max_slots)) {
             var victim: ?usize = null;
             for (r.slots.items, 0..) |s, i| {
                 if (!s.pinned) {
@@ -96,9 +107,16 @@ pub const Ring = struct {
             var gone = r.slots.orderedRemove(i);
             gone.deinit(r.a);
         }
+        if (r.slots.items.len >= max_slots) return error.SnapshotBudget;
         if (r.used + need > r.budget and r.slots.items.len > 0) return error.SnapshotBudget;
     }
 };
+
+// Host-testable bound used by checkpoint capture before indexing stepped_ids.
+pub fn steppedCopyLen(stepped_len: u32, stepped_cap: usize) !usize {
+    if (stepped_len > stepped_cap) return error.SteppedLenOverflow;
+    return stepped_len;
+}
 
 pub fn copyBytes(dst: []u8, src: []const u8) void {
     const n = @min(dst.len, src.len);
@@ -205,4 +223,69 @@ test "ring evicts unpinned snapshots and keeps a pinned prefix" {
     try std.testing.expectEqual(@as(usize, 2), ring.slots.items.len);
     try std.testing.expect(ring.slots.items[0].pinned);
     try std.testing.expect(!ring.slots.items[1].pinned);
+}
+
+test "put consumes the snapshot on SnapshotBudget failure" {
+    const a = std.testing.allocator;
+    var ring = Ring.init(a, 1);
+    defer ring.deinit();
+    var m = MockEngine{ .a = a };
+    defer m.deinit();
+    try m.feedSlice(&.{1});
+    try ring.put(try m.capture(true));
+    try m.feed(2);
+    const snap = try m.capture(false);
+    try std.testing.expectError(error.SnapshotBudget, ring.put(snap));
+    try std.testing.expectEqual(@as(usize, 1), ring.slots.items.len);
+    try std.testing.expect(ring.slots.items[0].pinned);
+}
+
+test "put consumes the snapshot on OOM" {
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var ring = Ring.init(failing.allocator(), 1 << 20);
+    defer ring.deinit();
+    var m = MockEngine{ .a = a };
+    defer m.deinit();
+    try m.feed(1);
+    const snap = try m.capture(false);
+    try std.testing.expectError(error.OutOfMemory, ring.put(snap));
+    try std.testing.expectEqual(@as(usize, 0), ring.slots.items.len);
+}
+
+test "clear keeps pinned snapshots without allocating" {
+    const a = std.testing.allocator;
+    var ring = Ring.init(a, 1 << 20);
+    defer ring.deinit();
+    var m = MockEngine{ .a = a };
+    defer m.deinit();
+    try m.feed(1);
+    try ring.put(try m.capture(true));
+    try m.feed(2);
+    try ring.put(try m.capture(false));
+    ring.clear();
+    try std.testing.expectEqual(@as(usize, 1), ring.slots.items.len);
+    try std.testing.expect(ring.slots.items[0].pinned);
+    try std.testing.expectEqual(ring.slots.items[0].bytes(), ring.used);
+}
+
+test "ring refuses a 33rd pinned snapshot" {
+    const a = std.testing.allocator;
+    var ring = Ring.init(a, 1 << 20);
+    defer ring.deinit();
+    var m = MockEngine{ .a = a };
+    defer m.deinit();
+    var i: u32 = 0;
+    while (i < max_slots) : (i += 1) {
+        try m.feed(i + 1);
+        try ring.put(try m.capture(true));
+    }
+    try m.feed(99);
+    try std.testing.expectError(error.SnapshotBudget, ring.put(try m.capture(true)));
+    try std.testing.expectEqual(max_slots, ring.slots.items.len);
+}
+
+test "steppedCopyLen rejects a length past the stepped_ids capacity" {
+    try std.testing.expectEqual(@as(usize, 8), try steppedCopyLen(8, 4096));
+    try std.testing.expectError(error.SteppedLenOverflow, steppedCopyLen(4097, 4096));
 }

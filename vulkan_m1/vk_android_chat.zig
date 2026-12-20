@@ -163,7 +163,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         .disable_reuse = disable_reuse,
         .prev_len = prev_len,
         .ids = ids,
-        .stepped = eng.stepped_ids[0..prev_len],
+        .stepped = eng.stepped_ids[0..@min(prev_len, eng.stepped_ids.len)],
         .has_mtp = eng.has_mtp,
         .mtp_pos = eng.mtp_pos,
         .settings_changed = settings_changed,

@@ -11,6 +11,14 @@ pub const Message = struct {
     tool_call_id: []u8 = &.{},
 };
 
+pub const min_ctx: u32 = 256;
+pub const max_ctx_cap: u32 = 4096;
+
+pub fn clampContext(context: u32) u32 {
+    const raw = if (context == 0) 2048 else context;
+    return @max(min_ctx, @min(max_ctx_cap, raw));
+}
+
 pub const Stats = struct {
     ttft_ms: f64 = 0,
     prompt_tokens: u32 = 0,
@@ -157,6 +165,31 @@ test "overflow trim drops oldest turns and keeps the system pin" {
     _ = overflow.trimOldest(&buf, &n, overflow.dropCount(n, 1, 4));
     try std.testing.expectEqualStrings("system", buf[0].role);
     try std.testing.expect(n < buf.len);
+}
+
+test "context above 4096 clamps to the stepped_ids capacity" {
+    try std.testing.expectEqual(@as(u32, 4096), clampContext(4097));
+    try std.testing.expectEqual(@as(u32, 4096), clampContext(8192));
+    try std.testing.expectEqual(@as(u32, 256), clampContext(1));
+    try std.testing.expectEqual(@as(u32, 2048), clampContext(0));
+    try std.testing.expectEqual(@as(u32, 2048), clampContext(2048));
+}
+
+test "mid-turn error invalidates live state so the next turn rebuilds" {
+    const a = std.testing.allocator;
+    var s = Session.init(a, 1 << 20);
+    defer s.deinit();
+    try s.live.feedSlice(&.{ 1, 2, 3 });
+    try s.ring.put(try s.live.capture(false));
+    s.live.reset();
+    s.stream.clearRetainingCapacity();
+    s.ring.clear();
+    try std.testing.expectEqual(@as(usize, 0), s.live.ids.items.len);
+    const turn = try planTurn(a, "", "NEXT", s.stream.items, &.{ 1, 2, 3, 4 }, &.{}, s.live.ids.items, &s.ring, false);
+    defer a.free(turn.ids);
+    try std.testing.expectEqual(plan.Action.rebuild, turn.action);
+    try applyPlan(&s.live, &s.ring, turn);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, s.live.ids.items);
 }
 
 test "cancel flag is per session" {

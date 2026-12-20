@@ -29,6 +29,10 @@ typedef struct tf_vk_stats {
     const char *error_name;
 } tf_vk_stats;
 
+/* Session lifetime is single-owner. Do not call tf_vk_close while another thread is in
+   tf_vk_chat, tf_vk_reset, or tf_vk_session_stop. tf_vk_session_stop only sets a flag and
+   must not race tf_vk_close. context and opts max_ctx clamp to 256..4096. NULL model_dir
+   returns NULL. */
 tf_vk_session *tf_vk_open(const char *model_dir, uint32_t context, const char *opts_json, tf_vk_stats *stats);
 int tf_vk_chat(tf_vk_session *session, const uint8_t *text, size_t len, int max_new, float temperature,
                tf_vk_piece_fn piece_cb, void *user, tf_vk_stats *stats);

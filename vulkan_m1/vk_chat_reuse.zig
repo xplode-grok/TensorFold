@@ -35,7 +35,11 @@ pub fn canonicalJson(a: std.mem.Allocator, json: []const u8) ![]u8 {
 pub fn decide(state: *State, eng: *engine_mod.VkQwen4Engine, ids: []const u32, disable: bool) !Decision {
     var views_buf: [32]plan.CheckpointView = undefined;
     const views = state.ring.views(&views_buf);
-    const live = eng.stepped_ids[0..eng.stepped_len];
+    const live_n = snap.steppedCopyLen(eng.stepped_len, eng.stepped_ids.len) catch {
+        ckpt.invalidate(eng);
+        return .{ .prefill_start = 0, .action = .rebuild };
+    };
+    const live = eng.stepped_ids[0..live_n];
     const p = plan.plan(live, ids, views, disable);
     switch (p.action) {
         .reuse_live => {
@@ -63,8 +67,5 @@ pub fn decide(state: *State, eng: *engine_mod.VkQwen4Engine, ids: []const u32, d
 pub fn remember(a: std.mem.Allocator, state: *State, eng: *engine_mod.VkQwen4Engine, pinned: bool) void {
     if (eng.stepped_len == 0) return;
     const captured = ckpt.capture(a, eng, pinned) catch return;
-    state.ring.put(captured) catch {
-        var tmp = captured;
-        tmp.deinit(a);
-    };
+    state.ring.put(captured) catch {};
 }

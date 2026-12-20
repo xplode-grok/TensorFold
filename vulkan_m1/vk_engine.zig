@@ -2326,7 +2326,7 @@ pub const VkQwen4Engine = struct {
         const NE: u32 = @intCast(mc.experts);
         const TK: u32 = @intCast(mc.top_k);
         const VOCAB: u32 = @intCast(mc.vocab);
-        const MAX_CTX: u32 = @max(@as(u32, 256), max_ctx_in);
+        const MAX_CTX: u32 = @max(@as(u32, 256), @min(@as(u32, 4096), max_ctx_in));
         const centered = mc.norm_weights == .hf_gamma;
         const conv_bf16 = (r.header.get("model.language_model.layers.0.linear_attn.conv1d.weight") orelse return error.MissingTensor).dtype == .bf16;
         const norm_mid_bf16 = (r.header.get("model.language_model.layers.0.linear_attn.norm.weight") orelse return error.MissingTensor).dtype == .bf16;

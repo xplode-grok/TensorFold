@@ -36,7 +36,7 @@ fn mtpBytes(eng: *const engine_mod.VkQwen4Engine) usize {
 
 pub fn capture(a: std.mem.Allocator, eng: *engine_mod.VkQwen4Engine, pinned: bool) !snap.Snapshot {
     if (c_wait.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
-    const n = eng.stepped_len;
+    const n = try snap.steppedCopyLen(eng.stepped_len, eng.stepped_ids.len);
     const ids = try a.alloc(u32, n);
     errdefer a.free(ids);
     @memcpy(ids, eng.stepped_ids[0..n]);
@@ -55,17 +55,19 @@ pub fn capture(a: std.mem.Allocator, eng: *engine_mod.VkQwen4Engine, pinned: boo
         }
     }
 
-    const kv = try a.alloc(u8, kvBytes(eng, n));
+    const kv = try a.alloc(u8, kvBytes(eng, @intCast(n)));
     errdefer a.free(kv);
     const row = kvRowBytes(eng);
     const take = @as(usize, n) * row;
     var ko: usize = 0;
     for (eng.layers) |ls| {
         if (ls.b_kc) |b| {
+            if (take > b.len) return error.BadSnapshot;
             @memcpy(kv[ko..][0..take], b.ptr[0..take]);
             ko += take;
         }
         if (ls.b_vc) |b| {
+            if (take > b.len) return error.BadSnapshot;
             @memcpy(kv[ko..][0..take], b.ptr[0..take]);
             ko += take;
         }
@@ -79,6 +81,7 @@ pub fn capture(a: std.mem.Allocator, eng: *engine_mod.VkQwen4Engine, pinned: boo
     errdefer a.free(mtp);
     if (eng.mtp) |ms| {
         const mt = @as(usize, eng.mtp_pos) * row;
+        if (mt > ms.b_kc.len or mt > ms.b_vc.len) return error.BadSnapshot;
         @memcpy(mtp[0..mt], ms.b_kc.ptr[0..mt]);
         @memcpy(mtp[mt..][0..mt], ms.b_vc.ptr[0..mt]);
         @memcpy(mtp[mt * 2 ..][0..ms.b_saved_h.len], ms.b_saved_h.ptr[0..ms.b_saved_h.len]);
@@ -134,6 +137,7 @@ pub fn restore(eng: *engine_mod.VkQwen4Engine, s: *const snap.Snapshot) !void {
     if (eng.mtp) |ms| {
         const mt = @as(usize, s.mtp_pos) * row;
         if (s.mtp.len < mt * 2 + ms.b_saved_h.len) return error.BadSnapshot;
+        if (mt > ms.b_kc.len or mt > ms.b_vc.len) return error.BadSnapshot;
         @memcpy(ms.b_kc.ptr[0..mt], s.mtp[0..mt]);
         @memcpy(ms.b_vc.ptr[0..mt], s.mtp[mt..][0..mt]);
         @memcpy(ms.b_saved_h.ptr[0..ms.b_saved_h.len], s.mtp[mt * 2 ..][0..ms.b_saved_h.len]);
