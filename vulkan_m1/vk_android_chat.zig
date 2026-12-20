@@ -4,10 +4,17 @@ const template = @import("template");
 const engine_mod = @import("vk_engine.zig");
 const chat_render = @import("vk_chat_render.zig");
 const baseline = @import("vk_chat_baseline.zig");
+const reuse = @import("vk_chat_reuse.zig");
+const session_abi = @import("vk_session_abi.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
+var reuse_state: ?reuse.State = null;
+
+comptime {
+    _ = session_abi;
+}
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -43,7 +50,10 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    var prompt = chat_render.renderMessages(a, threaded.io(), std.mem.span(model), messages[0..len]) catch |err| {
+    const owned_json = reuse.canonicalJson(a, messages[0..len]) catch null;
+    defer if (owned_json) |j| a.free(j);
+    const canon_json = owned_json orelse messages[0..len];
+    var prompt = chat_render.renderMessages(a, threaded.io(), std.mem.span(model), canon_json) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_TEMPLATE_ERROR {s}\n", .{name});
         if (baseline.active()) baseline.fail(name, false);
@@ -132,6 +142,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             }
             existing.deinit();
             cached_engine = null;
+            if (reuse_state) |*st| st.clearLive();
             if (baseline.active()) settings_changed = true;
         }
         const created = try engine_mod.VkQwen4Engine.open(a, io, model, want_max_ctx);
@@ -140,14 +151,14 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     };
     const t_loaded = nowNs();
 
-    // Multi-turn KV/GDN prefix reuse: if the new prompt extends the exact stepped token history,
-    // skip reset() and only prefill the new suffix tokens!
+    // Multi-turn reuse: live extension, else checkpoint restore at the token LCP, else rebuild.
     var prefill_start: usize = 0;
     const prev_len: usize = eng.stepped_len;
     const disable_reuse = blk: {
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
+    if (reuse_state == null) reuse_state = reuse.State.init(a);
     if (baseline.active()) baseline.observeGate(.{
         .disable_reuse = disable_reuse,
         .prev_len = prev_len,
@@ -157,14 +168,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         .mtp_pos = eng.mtp_pos,
         .settings_changed = settings_changed,
     }, eng.ec.hits, eng.ec.misses, eng.ec.loads);
-    if (!disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
-        prefill_start = prev_len;
-        if (eng.has_mtp) {
-            try eng.mtpAbsorbSaved(ids[prefill_start]);
-        }
-    } else {
-        eng.reset();
-    }
+    const decision = try reuse.decide(&reuse_state.?, eng, ids, disable_reuse);
+    prefill_start = decision.prefill_start;
+    if (prefill_start > 0 and eng.has_mtp) try eng.mtpAbsorbSaved(ids[prefill_start]);
 
     const eos_im_end = tokenizer.specialTokenId("<|im_end|>");
     const eos_eot = tokenizer.specialTokenId("<|endoftext|>");
@@ -298,6 +304,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    if (reuse_state) |*st| reuse.remember(a, st, eng, false);
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -409,5 +416,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
     });
+    if (reuse_state) |*st| reuse.remember(a, st, eng, false);
     if (baseline.active()) baseline.finish(prefill_start, ids.len - prefill_start, prefill_start != 0, t_first, prefill_tps, dec_tps, eng.ec.hits, eng.ec.misses, eng.ec.loads);
 }

@@ -18,6 +18,8 @@ shaders were written for that GPU; others are untested.
 | `shaders/*.comp` | The GLSL compute shaders (`*_m2` run two token positions in one pass, `*q4*` read 4-bit dense weights) |
 | `vk_engine.zig` | The model: loading, the expert cache and its reader threads, prefill, decode and the draft head |
 | `vk_android_chat.zig` | The exported C ABI: chat template, tokenizer, prefix reuse between turns, token callback |
+| `vk_session.zig`, `vk_session_rt.zig`, `vk_session_abi.zig` | Stateful session ABI (`tf_vk_open` / `tf_vk_chat`) with incremental prefill |
+| `vk_snapshot.zig`, `vk_engine_ckpt.zig`, `vk_prefix_plan.zig` | Checkpoints, restore, and live/LCP reuse planning |
 | `vk_chat_render.zig` | The chat-template render that ABI uses |
 | `vk_chat_baseline.zig` | Optional per-turn JSONL (`TF_VK_BASELINE=1`) |
 | `prefix_roundtrip.zig`, `baseline_bench.py` | Host prefix study and the on-device multi-turn driver. See [docs/android-baseline/BASELINE.md](../docs/android-baseline/BASELINE.md) |
@@ -59,7 +61,11 @@ ignores that folder.
 typedef void (*tf_token_fn)(void *ctx, const uint8_t *utf8, size_t len);
 int  tf_vk_chat_generate_messages(const char *model_dir, const uint8_t *messages_json, size_t len, tf_token_fn, void *ctx);
 void tf_vk_chat_stop(void);
+tf_vk_session *tf_vk_open(const char *model_dir, uint32_t context, const char *opts_json, tf_vk_stats *stats);
+int  tf_vk_chat(tf_vk_session *, const uint8_t *text, size_t len, int max_new, float temperature, tf_vk_piece_fn, void *, tf_vk_stats *);
 ```
+
+See [docs/android-session/P1.md](../docs/android-session/P1.md) for the session ABI. The four older exports are unchanged.
 
 `messages_json` is a JSON array of `{"role", "content"}` objects. The callback receives the whole reply so far
 each time, not the new piece. The call returns 0 when the reply is complete, -2 when Vulkan could not be opened or
