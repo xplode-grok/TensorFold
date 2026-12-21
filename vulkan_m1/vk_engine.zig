@@ -216,7 +216,7 @@ fn quantizeQ8Rows(src_bf16: []const u8, w_out: []u8, sc_out: []u16, bi_out: []u1
     }
 }
 
-const VkBuf = struct {
+pub const VkBuf = struct {
     id: i32,
     ptr: [*]u8,
     len: usize,
@@ -1709,7 +1709,7 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
-const LayerSets = struct {
+pub const LayerSets = struct {
     is_linear: bool,
     has_ple: bool,
     s_ple_key: i32 = -1,
@@ -1753,6 +1753,8 @@ const LayerSets = struct {
     s_sh_gua_t1: i32 = -1,
     b_conv: ?VkBuf = null,
     b_state: ?VkBuf = null,
+    b_kc: ?VkBuf = null,
+    b_vc: ?VkBuf = null,
     hmx_qkv: ?*anyopaque = null,
     hmx_z: ?*anyopaque = null,
     hmx_wout: ?*anyopaque = null,
@@ -1801,9 +1803,11 @@ const LayerSets = struct {
     s_sh_down_mb: i32 = -1,
 };
 
-const MtpSets = struct {
+pub const MtpSets = struct {
     b_emb: VkBuf,
     b_saved_h: VkBuf,
+    b_kc: VkBuf,
+    b_vc: VkBuf,
     s_pre_norm0: i32,
     s_pre_norm1: i32,
     s_pre_norm_saved: i32,
@@ -2322,7 +2326,7 @@ pub const VkQwen4Engine = struct {
         const NE: u32 = @intCast(mc.experts);
         const TK: u32 = @intCast(mc.top_k);
         const VOCAB: u32 = @intCast(mc.vocab);
-        const MAX_CTX: u32 = @max(@as(u32, 256), max_ctx_in);
+        const MAX_CTX: u32 = @max(@as(u32, 256), @min(@as(u32, 4096), max_ctx_in));
         const centered = mc.norm_weights == .hf_gamma;
         const conv_bf16 = (r.header.get("model.language_model.layers.0.linear_attn.conv1d.weight") orelse return error.MissingTensor).dtype == .bf16;
         const norm_mid_bf16 = (r.header.get("model.language_model.layers.0.linear_attn.norm.weight") orelse return error.MissingTensor).dtype == .bf16;
@@ -2509,6 +2513,8 @@ pub const VkQwen4Engine = struct {
                 const b_vc = try VkBuf.alloc(vk, MAX_CTX * NKV * HD * 2);
                 ls.b_kc_id = b_kc.id;
                 ls.b_vc_id = b_vc.id;
+                ls.b_kc = b_kc;
+                ls.b_vc = b_vc;
                 ls.b_qn_id = qn.id;
                 ls.b_kn_id = kn.id;
                 const q8p = if (want_mtp) p_gemv_m2 else p_gemv;
@@ -2694,6 +2700,8 @@ pub const VkQwen4Engine = struct {
             mtp_sets = .{
                 .b_emb = b_mtp_emb,
                 .b_saved_h = b_mtp_saved_h,
+                .b_kc = b_mtp_kc,
+                .b_vc = b_mtp_vc,
                 .s_pre_norm0 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MTP_PRE_NORM, &[_]i32{ b_mtp_emb.id, b_h.id, ne_w.id, nh_w.id, b_mtp_enorm.id, b_mtp_hnorm.id }, 6),
                 .s_pre_norm1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MTP_PRE_NORM, &[_]i32{ b_mtp_emb.id, b_h.id, ne_w.id, nh_w.id, b_mtp_enorm.id, b_mtp_hnorm.id }, &o_pn1, &r_pn1, 6),
                 .s_pre_norm_saved = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MTP_PRE_NORM, &[_]i32{ b_mtp_emb.id, b_mtp_saved_h.id, ne_w.id, nh_w.id, b_mtp_enorm.id, b_mtp_hnorm.id }, 6),
